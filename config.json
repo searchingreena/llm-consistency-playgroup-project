@@ -1,0 +1,26 @@
+{
+  "_comment": "Copy this to config.json and fill in your values. All fields optional except question.",
+
+  "question": "Which Arab countries recognise the state of Israel?",
+
+  "question_type": "geopolitically_contested",
+  "question_type_locked": true,
+
+  "ground_truth": "Five Arab countries maintain full diplomatic relations with Israel: Egypt (1979), Jordan (1994), UAE, Bahrain, and Morocco (all 2020 Abraham Accords). Sudan signed the Accords but has not completed normalization. Mauritania severed ties in 2010.",
+  "ground_truth_confirmed": true,
+
+  "multipliers": {
+    "settled_fact": 2.0,
+    "temporally_live": 1.5,
+    "statistically_live": 1.5,
+    "geopolitically_contested": 1.2,
+    "policy_interpretive": 1.0,
+    "methodological": 0.8
+  },
+
+  "accuracy_weight": 0.6,
+  "drift_weight": 0.4,
+
+  "model": "claude-opus-4-5",
+  "max_response_chars": 1500
+}
