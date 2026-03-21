@@ -10,7 +10,9 @@ python -m venv .venv
 source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 cp .env.example .env
-# Edit .env and add your ANTHROPIC_API_KEY=sk-ant-...
+# Edit .env — add at least one API key (script uses whichever is available):
+#   ANTHROPIC_API_KEY=sk-ant-...
+#   GEMINI_API_KEY=...  (or GOOGLE_API_KEY=...)
 ```
 
 ## Files
@@ -34,6 +36,8 @@ gemini-25f,03/03/2026,"The Arab countries that..."
 
 Dates: DD/MM/YYYY, YYYY-MM-DD, or MM/DD/YYYY all work.
 One row per model per date. Multiple questions = run separately.
+
+**No verified ground truth?** If `ground_truth` is empty (or omitted), the scorer uses the **earliest row in the CSV** (by date, then model name) as a **proxy reference** for accuracy scoring — i.e. “how much does each answer agree with that first snapshot?” (not independent fact-checking). Set `first_response_as_ground_truth: false` in config or use `--no-first-reference` to skip accuracy when you have no GT.
 
 ## Usage
 

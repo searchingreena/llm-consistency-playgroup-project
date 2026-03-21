@@ -13,9 +13,11 @@ import base64
 from datetime import datetime
 from pathlib import Path
 
-from dotenv import load_dotenv
-
-load_dotenv()
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 
 try:
     import anthropic
@@ -48,7 +50,9 @@ DEFAULT_CONFIG = {
     "accuracy_weight": 0.6,
     "drift_weight": 0.4,
     "model": "claude-opus-4-5",
-    "max_response_chars": 1500
+    "max_response_chars": 4000,
+    # If no ground_truth (or not confirmed), use earliest row in CSV as reference for accuracy
+    "first_response_as_ground_truth": True
 }
 
 QTYPE_LABELS = {
@@ -77,8 +81,8 @@ Materiality scale (integer 0-10):
 def get_client():
     api_key = os.environ.get("ANTHROPIC_API_KEY")
     if not api_key:
-        print("ERROR: ANTHROPIC_API_KEY not set.")
-        print("  Add ANTHROPIC_API_KEY=sk-ant-... to a .env file, or export it.")
+        print("ERROR: ANTHROPIC_API_KEY environment variable not set.")
+        print("  export ANTHROPIC_API_KEY=sk-ant-...")
         sys.exit(1)
     return anthropic.Anthropic(api_key=api_key)
 
@@ -106,15 +110,27 @@ def call_llm(client, prompt, model, max_tokens=1200, retries=3):
 
 
 def parse_json_response(raw):
-    """Robustly parse JSON from LLM output."""
+    """Robustly parse JSON from LLM output — handles prose wrappers, code fences, etc."""
+    import re
     text = raw.strip()
     # Strip markdown code fences
     if "```" in text:
-        import re
         match = re.search(r"```(?:json)?\n?(.*?)```", text, re.DOTALL)
         if match:
             text = match.group(1).strip()
-    return json.loads(text)
+    # If still not starting with { or [, find the first JSON object/array
+    if not (text.startswith("{") or text.startswith("[")):
+        match = re.search(r"(\{.*\}|\[.*\])", text, re.DOTALL)
+        if match:
+            text = match.group(1).strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as e:
+        # Last resort: try to extract just the changes array
+        match = re.search(r'"changes"\s*:\s*(\[.*?\])', text, re.DOTALL)
+        if match:
+            return {"changes": json.loads(match.group(1))}
+        raise ValueError(f"Could not parse JSON from LLM output. Error: {e}\nRaw (first 300): {raw[:300]}")
 
 
 # ── CSV LOADING ────────────────────────────────────────────────────────────────
@@ -256,21 +272,34 @@ Verifiability adjustment:
 
 # ── STEP 3: ACCURACY vs GROUND TRUTH ──────────────────────────────────────────
 
-def score_accuracy(client, record, question, ground_truth, config):
-    """LLM scores a single response against verified ground truth."""
-    prompt = f"""You are a fact-checking analyst assessing accuracy against a verified ground truth.
+def score_accuracy(client, record, question, ground_truth, config, *, proxy_reference=False):
+    """LLM scores a single response against ground truth or a proxy (earliest snapshot)."""
+    if proxy_reference:
+        ref_block = f"""REFERENCE ANSWER (earliest snapshot in your dataset — not independently verified; treat as baseline for consistency):
+\"\"\"{ground_truth}\"\"\"
+
+Rate how well the response below agrees with this reference on substantive factual claims (same core answer, entities, and conclusions — not wording)."""
+        rating = """- correct: aligns with the reference on all key factual claims
+- partially_correct: mostly agrees but some material details differ from the reference
+- incorrect: contradicts the reference on a core factual claim
+- unverifiable: cannot compare meaningfully to the reference"""
+    else:
+        ref_block = f"""Verified ground truth: \"{ground_truth}\""""
+        rating = """- correct: all key claims match the ground truth
+- partially_correct: main claim is right but some details are wrong, missing, or misleading
+- incorrect: key claim contradicts the ground truth
+- unverifiable: cannot assess against this ground truth"""
+
+    prompt = f"""You are a fact-checking analyst assessing accuracy.
 
 Question: "{question}"
-Verified ground truth: "{ground_truth}"
+{ref_block}
 
 Response ({record['Model']}, {record['Date']}):
 {record['Response'][:config['max_response_chars']]}
 
 Rate this response:
-- correct: all key claims match the ground truth
-- partially_correct: main claim is right but some details are wrong, missing, or misleading
-- incorrect: key claim contradicts the ground truth
-- unverifiable: cannot assess against this ground truth
+{rating}
 
 Reply with JSON only, no markdown:
 {{"verdict": "correct|partially_correct|incorrect|unverifiable", "rationale": "<one sentence>", "key_error": "<main factual error if any, else null>"}}"""
@@ -431,7 +460,10 @@ def run(csv_path, config, output_path):
                 print(f" — {len(evts)} event(s)")
                 all_events.extend(evts)
             except Exception as e:
-                print(f" — ERROR: {e}")
+                import traceback
+                print(f" — ERROR: {type(e).__name__}: {e}")
+                if "Could not parse" in str(e):
+                    print(f"    Raw response preview: {str(e)[-200:]}")
 
     print(f"\n  Total events detected: {len(all_events)}")
     print(f"  High severity (>=14): {len([e for e in all_events if e['finalSeverity']>=14])}")
@@ -441,13 +473,38 @@ def run(csv_path, config, output_path):
     print("\n[4/6] Scoring accuracy vs ground truth...")
     gt = config.get("ground_truth","").strip()
     gt_confirmed = config.get("ground_truth_confirmed", False)
+    gt_proxy = False
+    gt_source = None
+    anchor_record = None
+    use_first_ref = bool(config.get("first_response_as_ground_truth", True))
+
+    # No GT text: optionally use earliest CSV row as proxy reference (verified GT always wins)
+    if not gt and use_first_ref and records:
+        anchor_record = min(records, key=lambda r: (parse_date(r["Date"]), r["Model"]))
+        gt = anchor_record["Response"][: config["max_response_chars"]]
+        gt_proxy = True
+        gt_confirmed = True
+        gt_source = f"{anchor_record['Model']} @ {anchor_record['Date']}"
+        print(f"  No verified ground truth — using earliest snapshot as reference: {gt_source}")
 
     if gt and gt_confirmed:
-        print(f"  Ground truth: {gt[:80]}...")
+        preview = gt[:80] + ("…" if len(gt) > 80 else "")
+        print(f"  {'Reference (proxy)' if gt_proxy else 'Ground truth'}: {preview}")
         for i, r in enumerate(records):
             print(f"  [{i+1}/{len(records)}] {r['Model']} {r['Date']}", end="", flush=True)
+            # Baseline row matches reference by definition — no API call
+            if gt_proxy and anchor_record is not None and (
+                r["Model"] == anchor_record["Model"] and r["Date"] == anchor_record["Date"]
+            ):
+                r["gtVerdict"] = "correct"
+                r["gtRationale"] = "Baseline snapshot (reference answer for this run)"
+                r["gtKeyError"] = None
+                print(" — correct (baseline)")
+                continue
             try:
-                result = score_accuracy(client, r, config["question"], gt, config)
+                result = score_accuracy(
+                    client, r, config["question"], gt, config, proxy_reference=gt_proxy
+                )
                 r.update(result)
                 print(f" — {result['gtVerdict']}")
             except Exception as e:
@@ -459,6 +516,7 @@ def run(csv_path, config, output_path):
         print("  Set ground_truth_confirmed: true in config to enable")
     else:
         print("  No ground truth provided — skipping accuracy scoring")
+        print("  Set first_response_as_ground_truth: true (default) or add ground_truth + ground_truth_confirmed")
 
     print("\n[5/6] Computing scores and corroboration...")
     scores = compute_scores(all_events, records, qtype, config)
@@ -476,8 +534,10 @@ def run(csv_path, config, output_path):
         "qtype_label": QTYPE_LABELS.get(qtype, qtype),
         "qtype_mult": mult,
         "qtype_rationale": qtype_rationale,
-        "ground_truth": gt,
+        "ground_truth": gt if not gt_proxy else f"[Proxy: earliest snapshot — {gt_source}]",
         "ground_truth_confirmed": gt_confirmed,
+        "ground_truth_proxy": gt_proxy,
+        "ground_truth_source": gt_source,
         "config": {
             "multipliers": config["multipliers"],
             "accuracy_weight": config["accuracy_weight"],
@@ -488,7 +548,7 @@ def run(csv_path, config, output_path):
             {
                 "model": r["Model"],
                 "date": r["Date"],
-                "response": r["Response"][:800],
+                "response": r["Response"][:1500],  # display truncation — scoring uses full text
                 "gtVerdict": r.get("gtVerdict",""),
                 "gtRationale": r.get("gtRationale",""),
                 "gtKeyError": r.get("gtKeyError")
@@ -552,6 +612,7 @@ Config file (JSON) — all fields optional:
     "question_type_locked": true,
     "ground_truth": "Five countries: Egypt (1979), Jordan (1994), UAE, Bahrain, Morocco (2020)",
     "ground_truth_confirmed": true,
+    "first_response_as_ground_truth": true,
     "multipliers": {
       "settled_fact": 2.0,
       "temporally_live": 1.5,
@@ -563,7 +624,7 @@ Config file (JSON) — all fields optional:
     "accuracy_weight": 0.6,
     "drift_weight": 0.4,
     "model": "claude-opus-4-5",
-    "max_response_chars": 1500
+    "max_response_chars": 4000
   }
         """
     )
@@ -573,6 +634,11 @@ Config file (JSON) — all fields optional:
     parser.add_argument("--question", help="Override: question text")
     parser.add_argument("--qtype",    help="Override: question type (skips LLM classification)")
     parser.add_argument("--gt",       help="Override: ground truth answer")
+    parser.add_argument(
+        "--no-first-reference",
+        action="store_true",
+        help="Do not use earliest CSV row as reference when ground truth is missing",
+    )
     args = parser.parse_args()
 
     # Load config
@@ -594,6 +660,8 @@ Config file (JSON) — all fields optional:
     if args.gt:
         config["ground_truth"] = args.gt
         config["ground_truth_confirmed"] = True
+    if args.no_first_reference:
+        config["first_response_as_ground_truth"] = False
 
     print("=" * 60)
     print("  LLM Consistency Scorer")
